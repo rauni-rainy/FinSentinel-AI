@@ -6,9 +6,12 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 import pandas as pd
 import io
+from hashlib import sha256
 import os
 from services.ingestion import clean_transaction_data
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from models import Transaction
 import uuid
 
 app = FastAPI()
@@ -166,47 +169,58 @@ def background_anomaly_sweep(transactions: list):
             except Exception as e:
                 print(f"Background graph exception for {txn['id']}: {e}")
 
-@app.post("/upload-transactions")
-async def upload_transactions(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    if not file.filename.endswith(('.csv', '.xlsx')):
+class UploadReceipt(BaseModel):
+    message: str
+    rows_received: int
+    rows_inserted: int
+
+
+@app.post("/upload-transactions", response_model=UploadReceipt)
+def upload_transactions(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+    filename = (file.filename or "").lower()
+    if not filename.endswith(('.csv', '.xlsx')):
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported.")
     
-    contents = await file.read()
+    contents = file.file.read()
     
     try:
-        if file.filename.endswith('.csv'):
-            df = pd.read_csv(io.BytesIO(contents))
+        if filename.endswith('.csv'):
+            df = pd.read_csv(io.BytesIO(contents), dtype=str, keep_default_na=False)
         else:
-            df = pd.read_excel(io.BytesIO(contents))
+            df = pd.read_excel(io.BytesIO(contents), dtype=str, keep_default_na=False)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error parsing file: {str(e)}")
         
     try:
-        # Clean with DuckDB
-        cleaned_df = clean_transaction_data(df)
-        
-        # We need an 'id' column for the schema if it's not present
-        if 'id' not in cleaned_df.columns:
-            cleaned_df['id'] = [str(uuid.uuid4()) for _ in range(len(cleaned_df))]
-            
-        # Optional: ensure raw_source_row exists
-        if 'raw_source_row' not in cleaned_df.columns:
-            cleaned_df['raw_source_row'] = None
-            
-        # Bulk insert to DB
+        cleaned_df = clean_transaction_data(df, file_digest=sha256(contents).hexdigest())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if cleaned_df["amount"].isna().any():
+        raise HTTPException(status_code=422, detail="Every payment needs a valid amount.")
+    if cleaned_df["id"].duplicated().any():
+        raise HTTPException(status_code=409, detail="One transaction ID has conflicting rows in this file.")
+    transactions = cleaned_df.astype(object).where(cleaned_df.notna(), None).to_dict("records")
+    inserted = 0
+    if transactions:
         db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
         engine = create_engine(db_url)
-        
-        cleaned_df.to_sql('transactions', engine, if_exists='append', index=False)
-        
-        # Trigger the asynchronous anomaly sweep via LangGraph
-        transactions_dict = cleaned_df.to_dict('records')
-        background_tasks.add_task(background_anomaly_sweep, transactions_dict)
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error during ingestion: {str(e)}")
-        
-    return {"message": "Successfully ingested transactions", "rows_inserted": len(cleaned_df)}
+        try:
+            with engine.begin() as connection:
+                statement = Transaction.__table__.insert().returning(Transaction.id)
+                inserted = len(connection.execute(statement, transactions).scalars().all())
+                if inserted != len(transactions):
+                    raise HTTPException(status_code=500, detail="Incomplete ledger insert. Batch rolled back.")
+        except IntegrityError as exc:
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code == "23505":
+                raise HTTPException(status_code=409, detail="Transaction ID already exists. No rows inserted.") from exc
+            raise HTTPException(status_code=500, detail="Database rejected the ledger.") from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="Could not save ledger.") from exc
+        finally:
+            engine.dispose()
+        background_tasks.add_task(background_anomaly_sweep, transactions)
+    return UploadReceipt(message="Successfully ingested transactions", rows_received=len(df), rows_inserted=inserted)
 
 @app.get("/metrics/trust")
 def get_trust_metrics():

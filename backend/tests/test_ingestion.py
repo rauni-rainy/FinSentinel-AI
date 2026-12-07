@@ -1,6 +1,7 @@
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import pandas as pd
+from decimal import Decimal
 import pytest
 from services.ingestion import clean_transaction_data
 import datetime
@@ -11,7 +12,7 @@ def test_clean_transaction_data_currency():
         "amount": ["$1,234.56", "€50.00", "1,000,000"]
     })
     cleaned = clean_transaction_data(df)
-    assert cleaned.loc[cleaned["id"] == "1", "amount"].iloc[0] == 1234.56
+    assert cleaned.loc[cleaned["id"] == "1", "amount"].iloc[0] == Decimal("1234.56")
     assert cleaned.loc[cleaned["id"] == "2", "amount"].iloc[0] == 50.00
     assert cleaned.loc[cleaned["id"] == "3", "amount"].iloc[0] == 1000000.0
 

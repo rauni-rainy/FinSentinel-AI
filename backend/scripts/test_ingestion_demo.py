@@ -2,6 +2,7 @@ import pandas as pd
 import glob
 import os
 import sys
+from decimal import Decimal
 
 sys.path.append("backend")
 from services.ingestion import clean_transaction_data
@@ -25,7 +26,7 @@ for f in files:
     assert "merchant_category" in cleaned_df.columns
     assert "merchant_id" in cleaned_df.columns
     assert "geo" in cleaned_df.columns
-    assert pd.api.types.is_numeric_dtype(cleaned_df["amount"])
+    assert cleaned_df["amount"].map(lambda value: isinstance(value, Decimal)).all()
     print("[OK] Schema and Types Verified!")
 
 print("\nALL FILES PASSED DUCKDB INGESTION TEST!")
