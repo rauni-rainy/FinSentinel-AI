@@ -1,35 +1,18 @@
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+from sqlalchemy import select
+from models import AuditLog, Transaction
 
-from agents.graph import build_investigation_graph
-from langgraph.checkpoint.memory import MemorySaver
-import uuid
 
-def test_safe_transaction_bypasses_llm():
-    # Transaction well below LLM and HITL threshold (fast-screen PASS)
-    txn = {
-        "transaction_id": str(uuid.uuid4()),
-        "amount": 25.0,
-        "merchant_category": "groceries"
-    }
-    
-    workflow = build_investigation_graph()
-    app = workflow.compile()
-    
-    initial_state = {
-        "transaction": txn,
-        "fast_screen_result": "PASS",
-        "retrieved_similar_cases": [],
-        "investigation_notes": "",
-        "risk_score": 0.0,
-        "calibrated_confidence": 0.0,
-        "recommended_action": "",
-        "human_decision": None,
-        "messages": []
-    }
-    
-    final_state = app.invoke(initial_state)
-    assert final_state.get("fast_screen_result") == "PASS"
-    assert final_state.get("human_decision") is None or final_state.get("human_decision") == "AUTO_RESOLVED"
-
+def test_safe_transaction_bypasses_llm(investigation):
+    client, database = investigation
+    from datetime import datetime
+    with database.begin() as conn:
+        conn.execute(Transaction.__table__.insert().values(id="prior", account_id="A", amount=25,
+                     timestamp=datetime(2026, 12, 6), device_id="d", merchant_id="m"))
+    body = "id,account_id,amount,timestamp,device_id,merchant_id\nsafe,A,25,2026-12-07,d,m"
+    assert client.post("/upload-transactions", files={"file": ("ledger.csv", body)}).status_code == 200
+    assert client.get("/cases/pending").json() == []
+    with database.connect() as conn:
+        actions = conn.scalars(select(AuditLog.action_type).where(AuditLog.execution_id == "safe")).all()
+    assert "screen_pass" in actions
+    assert "llm_invoke" not in actions
+    assert "investigation_completed" not in actions

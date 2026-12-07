@@ -23,6 +23,7 @@ dependencies = [
     "langchain-openai",
     "langchain-groq",
     "langchain-core",
+    "langchain-ollama",
     "langgraph-checkpoint-postgres",
     "mmh3",
     "bitarray",

@@ -6,7 +6,7 @@ from agents.nodes import (
     investigate_node, 
     calibrate_node, 
     human_review_gate_node, 
-    finalize_node
+    finalize_node, high_value
 )
 
 def build_investigation_graph():
@@ -23,7 +23,7 @@ def build_investigation_graph():
     
     def route_after_intake(state: InvestigationState) -> str:
         if state.get("fast_screen_result") == "PASS":
-            return "finalize"
+            return "human_review_gate" if high_value(state) else "finalize"
         return "retrieve_similar_cases"
 
     workflow.add_conditional_edges(
@@ -31,7 +31,8 @@ def build_investigation_graph():
         route_after_intake,
         {
             "retrieve_similar_cases": "retrieve_similar_cases",
-            "finalize": "finalize"
+            "finalize": "finalize",
+            "human_review_gate": "human_review_gate",
         }
     )
     

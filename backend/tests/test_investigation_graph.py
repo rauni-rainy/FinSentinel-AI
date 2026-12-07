@@ -5,7 +5,6 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from agents.graph import build_investigation_graph
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 import psycopg
@@ -13,10 +12,12 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), '.env'))
 
-def test_investigation_graph_interrupt_and_resume():
+def test_investigation_graph_interrupt_and_resume(investigation):
+    from agents.graph import build_investigation_graph
+    from main import checkpoint_dsn
     workflow = build_investigation_graph()
     
-    db_url = os.environ.get("DATABASE_URL")
+    db_url = checkpoint_dsn()
     # For LangGraph 0.2 PostgresSaver, we must use psycopg 3 sync connection with autocommit
     with psycopg.connect(db_url, autocommit=True) as conn:
         checkpointer = PostgresSaver(conn)

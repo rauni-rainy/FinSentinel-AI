@@ -45,66 +45,35 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
-async def escalation_sweep():
-    import psycopg
-    from langgraph.checkpoint.postgres import PostgresSaver
-    from agents.graph import build_investigation_graph
-    
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    
-    def _sync_db_check():
-        window_minutes = int(os.getenv("ESCALATION_WINDOW_MINUTES", "30"))
-        escalations = []
-        try:
-            with psycopg.connect(db_url, autocommit=True) as conn:
-                cp = PostgresSaver(conn)
-                workflow = build_investigation_graph()
-                app_graph = workflow.compile(checkpointer=cp)
-                
-                try:
-                    states = list(cp.list(None))
-                except Exception:
-                    states = []
-                
-                seen_threads = set()
-                for s in states:
-                    thread_id = s.config["configurable"]["thread_id"]
-                    if thread_id in seen_threads:
-                        continue
-                    seen_threads.add(thread_id)
-                    
-                    snapshot = app_graph.get_state({"configurable": {"thread_id": thread_id}})
-                    if snapshot.tasks and any(t.interrupts for t in snapshot.tasks):
-                        state_dict = snapshot.values
-                        escalated_at = state_dict.get("escalated_at")
-                        
-                        if not escalated_at and snapshot.created_at:
-                            now = datetime.now(timezone.utc)
-                            # snapshot.created_at is a string like '2026-08-17T20:27:44.828566+00:00'
-                            created_dt = datetime.fromisoformat(snapshot.created_at)
-                            if not created_dt.tzinfo:
-                                created_dt = created_dt.replace(tzinfo=timezone.utc)
-                            
-                            if (now - created_dt).total_seconds() > (window_minutes * 60):
-                                print(f"SWEEP: Escalating stale thread {thread_id}")
-                                app_graph.update_state(
-                                    {"configurable": {"thread_id": thread_id}}, 
-                                    {"escalated_at": now.isoformat()},
-                                    as_node="human_review_gate"
-                                )
-                                escalations.append(thread_id)
-        except Exception as e:
-            print(f"Sweep DB error: {e}")
-        return escalations
+def checkpoint_dsn():
+    from sqlalchemy.engine import make_url
+    url = make_url(os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel"))
+    return url.set(drivername="postgresql").render_as_string(hide_password=False)
 
+
+def overdue_since(snapshot):
+    if snapshot.values.get("escalated_at"):
+        return snapshot.values["escalated_at"]
+    if snapshot.created_at:
+        created = datetime.fromisoformat(snapshot.created_at)
+        deadline = created + timedelta(minutes=int(os.getenv("ESCALATION_WINDOW_MINUTES", "30")))
+        if datetime.now(timezone.utc) >= deadline:
+            return deadline.isoformat()
+    return None
+
+
+async def escalation_sweep():
+    notified = set()
     while True:
-        await asyncio.sleep(5)  # Wait for startup to complete
+        await asyncio.sleep(5)
         try:
-            escalations = await asyncio.to_thread(_sync_db_check)
-            for thread_id in escalations:
+            pending = await asyncio.to_thread(get_pending_cases)
+            overdue = {case["thread_id"] for case in pending if case["escalated_at"]}
+            for thread_id in overdue - notified:
                 await manager.broadcast({"event": "escalation", "thread_id": thread_id})
-        except Exception as e:
-            print(f"Sweep error: {e}")
+            notified = overdue
+        except Exception as exc:
+            print(f"Escalation sweep failed: {type(exc).__name__}")
         await asyncio.sleep(55)
 
 @app.on_event("startup")
@@ -140,15 +109,14 @@ def background_anomaly_sweep(transactions: list):
     from langgraph.checkpoint.postgres import PostgresSaver
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    with psycopg.connect(db_url, autocommit=True) as conn:
+    with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
         cp = PostgresSaver(conn)
         cp.setup()
         workflow = build_investigation_graph()
         app = workflow.compile(checkpointer=cp)
         
         for txn in transactions:
-            thread_id = f"sweep_{txn['id']}_{uuid.uuid4().hex[:4]}"
+            thread_id = f"sweep_{txn['id']}_{uuid.uuid4().hex}"
             config = {"configurable": {"thread_id": thread_id}}
             
             initial_state = {
@@ -158,16 +126,19 @@ def background_anomaly_sweep(transactions: list):
                     "amount": float(txn.get("amount", 0.0)) if pd.notna(txn.get("amount")) else 0.0,
                     "merchant_category": txn.get("merchant_category", "Unknown"),
                     "merchant_id": txn.get("merchant_id", "M-UNKNOWN"),
-                    "timestamp": str(txn.get("timestamp", "2026-01-01T00:00:00")),
+                    "timestamp": txn["timestamp"].isoformat() if txn.get("timestamp") is not None else None,
                     "device_id": txn.get("device_id", "DEV-UNKNOWN"),
                     "geo": txn.get("geo", "US-NY")
                 }
             }
             
             try:
-                list(app.stream(initial_state, config))
+                for event in app.stream(initial_state, config, stream_mode="updates"):
+                    if "__interrupt__" in event:
+                        from anyio import from_thread
+                        from_thread.run(manager.broadcast, {"event": "new_interrupt", "thread_id": thread_id})
             except Exception as e:
-                print(f"Background graph exception for {txn['id']}: {e}")
+                print(f"Background investigation failed for {txn['id']}: {type(e).__name__}")
 
 class UploadReceipt(BaseModel):
     message: str
@@ -297,54 +268,35 @@ def get_pending_cases():
     from langgraph.checkpoint.postgres import PostgresSaver
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    with psycopg.connect(db_url, autocommit=True) as conn:
+    with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
         cp = PostgresSaver(conn)
         workflow = build_investigation_graph()
         app = workflow.compile(checkpointer=cp)
         
+        # Avoid materializing every case's complete checkpoint history on each refresh.
         try:
-            states = list(cp.list(None))
-        except Exception:
-            states = []
-            
+            threads = conn.execute("SELECT DISTINCT thread_id FROM checkpoints WHERE checkpoint_ns = ''").fetchall()
+        except psycopg.errors.UndefinedTable:
+            return []
         pending = []
-        seen_threads = set()
-        
-        for s in states:
-            thread_id = s.config["configurable"]["thread_id"]
-            if thread_id in seen_threads:
+        for (thread_id,) in threads:
+            snapshot = app.get_state({"configurable": {"thread_id": thread_id}})
+            if not any(task.interrupts for task in snapshot.tasks):
                 continue
-            seen_threads.add(thread_id)
-            
-            try:
-                # get_state WITHOUT checkpoint_id returns the LATEST StateSnapshot for the thread
-                snapshot = app.get_state({"configurable": {"thread_id": thread_id}})
-                # NOTE: task.interrupts is () in stored checkpoints — it's only populated during
-                # live graph execution. The reliable signal is snapshot.next containing the
-                # interrupt node name ('human_review_gate').
-                is_paused = (
-                    "human_review_gate" in (snapshot.next or [])
-                    or (snapshot.tasks and any(t.interrupts for t in snapshot.tasks))
-                )
-                if is_paused:
-                    state_dict = snapshot.values
-                    txn = state_dict.get("transaction", {})
-                    pending.append({
-                        "thread_id": thread_id,
-                        "account": txn.get("account_id", "Unknown"),
-                        "amount": txn.get("amount", 0.0),
-                        "calibrated_confidence": state_dict.get("calibrated_confidence", 0.0),
-                        "risk_score": state_dict.get("risk_score", 0.0),
-                        "summary": state_dict.get("investigation_notes", ""),
-                        "recommended_action": state_dict.get("recommended_action", "APPROVE"),
-                        "escalated_at": state_dict.get("escalated_at")
-                    })
-            except Exception:
-                continue
-                
+            state = snapshot.values
+            txn = state["transaction"]
+            pending.append({
+                "thread_id": thread_id,
+                "account": txn.get("account_id") or "Unknown",
+                "amount": float(txn.get("amount", 0)),
+                "calibrated_confidence": state.get("calibrated_confidence"),
+                "risk_score": state.get("risk_score"),
+                "summary": state.get("investigation_notes", ""),
+                "recommended_action": state.get("recommended_action", "REVIEW"),
+                "escalated_at": overdue_since(snapshot),
+            })
         # Sort by confidence descending, then amount descending
-        pending.sort(key=lambda x: (x["calibrated_confidence"], x["amount"]), reverse=True)
+        pending.sort(key=lambda x: (x["calibrated_confidence"] or 0, x["amount"]), reverse=True)
         return pending
 
 @app.get("/cases/{thread_id}")
@@ -353,8 +305,7 @@ def get_case_details(thread_id: str):
     from langgraph.checkpoint.postgres import PostgresSaver
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    with psycopg.connect(db_url, autocommit=True) as conn:
+    with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
         cp = PostgresSaver(conn)
         workflow = build_investigation_graph()
         app = workflow.compile(checkpointer=cp)
@@ -371,7 +322,7 @@ def get_case_details(thread_id: str):
         txn = state_dict.get("transaction", {})
         cases = state_dict.get("retrieved_similar_cases", [])
         
-        # Build React Flow Nodes and Edges artificially from similar cases
+        # Similar cases link to the payment that produced the embedding query.
         nodes = [
             {"id": "root", "position": {"x": 250, "y": 50}, "data": {"label": f"Txn: {txn.get('transaction_id', 'Root')[:8]}", "isRoot": True}},
             {"id": "account", "position": {"x": 100, "y": 150}, "data": {"label": f"Acct: {txn.get('account_id', 'Unknown')}"}},
@@ -390,7 +341,7 @@ def get_case_details(thread_id: str):
                 "position": {"x": 100 + (idx * 280), "y": 250 + (idx % 2 * 50)},
                 "data": {"label": f"Past Txn: {full_text}", "fullText": full_text, "isFraud": case.get("is_fraud", False)}
             })
-            target_link = "account" if idx % 2 == 0 else "merchant"
+            target_link = "root"
             edges.append({
                 "id": f"e_{target_link}_{node_id}",
                 "source": target_link,
@@ -401,10 +352,14 @@ def get_case_details(thread_id: str):
         return {
             "thread_id": thread_id,
             "transaction": txn,
-            "calibrated_confidence": state_dict.get("calibrated_confidence", 0.0),
-            "risk_score": state_dict.get("risk_score", 0.0),
+            "activity_evidence": state_dict.get("activity_evidence"),
+            "fast_screen_result": state_dict.get("fast_screen_result"),
+            "reasoning_source": state_dict.get("reasoning_source"),
+            "similar_cases": cases,
+            "calibrated_confidence": state_dict.get("calibrated_confidence"),
+            "risk_score": state_dict.get("risk_score"),
             "summary": state_dict.get("investigation_notes", ""),
-            "recommended_action": state_dict.get("recommended_action", "APPROVE"),
+            "recommended_action": state_dict.get("recommended_action", "REVIEW"),
             "network": {"nodes": nodes, "edges": edges}
         }
 
@@ -419,17 +374,26 @@ def resume_case(thread_id: str, payload: ResumeRequest):
     from langgraph.types import Command
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    with psycopg.connect(db_url, autocommit=True) as conn:
+    with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
         cp = PostgresSaver(conn)
         workflow = build_investigation_graph()
         app = workflow.compile(checkpointer=cp)
         
         config = {"configurable": {"thread_id": thread_id}}
+        decision = payload.decision.strip()
+        if not decision or decision.upper() == "AUTO_RESOLVED":
+            raise HTTPException(status_code=422, detail="Choose a reviewer decision.")
+        # Serialize decisions for this case until this connection closes.
+        conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (thread_id,))
+        snapshot = app.get_state(config)
+        if not snapshot.values:
+            raise HTTPException(status_code=404, detail="Case not found")
+        if not any(task.interrupts for task in snapshot.tasks):
+            raise HTTPException(status_code=409, detail="This case is not waiting for a decision.")
         try:
-            for chunk in app.stream(Command(resume=payload.decision), config=config):
+            for chunk in app.stream(Command(resume=decision), config=config):
                 pass
-            return {"status": "success", "decision": payload.decision}
+            return {"status": "success", "decision": decision}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -439,8 +403,7 @@ def get_case_history(thread_id: str):
     from langgraph.checkpoint.postgres import PostgresSaver
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    with psycopg.connect(db_url, autocommit=True) as conn:
+    with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
         cp = PostgresSaver(conn)
         workflow = build_investigation_graph()
         app_graph = workflow.compile(checkpointer=cp)
@@ -474,10 +437,8 @@ async def fork_case(thread_id: str, payload: ForkRequest):
     from langgraph.checkpoint.postgres import PostgresSaver
     from agents.graph import build_investigation_graph
     
-    db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
-    
     def _fork_sync():
-        with psycopg.connect(db_url, autocommit=True) as conn:
+        with psycopg.connect(checkpoint_dsn(), autocommit=True) as conn:
             cp = PostgresSaver(conn)
             workflow = build_investigation_graph()
             app_graph = workflow.compile(checkpointer=cp)
@@ -488,8 +449,18 @@ async def fork_case(thread_id: str, payload: ForkRequest):
             new_thread_id = str(uuid.uuid4())
             new_config = {"configurable": {"thread_id": new_thread_id}}
             
+            if not old_state.values:
+                raise HTTPException(status_code=404, detail="Checkpoint not found")
             new_values = old_state.values.copy()
+            changed = {key for key, value in payload.overrides.items() if new_values.get(key) != value}
+            if changed - {"transaction", "calibrated_confidence", "risk_score", "recommended_action"}:
+                raise HTTPException(status_code=422, detail="Evidence and reviewer decisions are recorded by the workflow.")
+            if "transaction" in changed:
+                updated = {**new_values["transaction"], **payload.overrides["transaction"]}
+                app_graph.invoke({"transaction": updated}, new_config)
+                return new_thread_id
             new_values.update(payload.overrides)
+            new_values["human_decision"] = None
             
             # Determine which node produced this state to pretend it just finished
             as_node = old_state.metadata.get("source")
@@ -514,6 +485,8 @@ async def fork_case(thread_id: str, payload: ForkRequest):
                         as_node = None
                 
             # If still None or missing, default to input
+            if as_node == "human_review_gate" or not old_state.next:
+                as_node = "calibrate"  # A fork needs its own reviewer decision.
             if not as_node or as_node == "input":
                 app_graph.update_state(new_config, new_values)
             else:
@@ -527,6 +500,8 @@ async def fork_case(thread_id: str, payload: ForkRequest):
     try:
         new_id = await asyncio.to_thread(_fork_sync)
         return {"status": "success", "new_thread_id": new_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -7,8 +7,8 @@ export type PendingCase = {
   thread_id: string;
   account: string;
   amount: number;
-  calibrated_confidence: number;
-  risk_score: number;
+  calibrated_confidence: number | null;
+  risk_score: number | null;
   summary: string;
   recommended_action: string;
   escalated_at?: string;
@@ -45,7 +45,7 @@ export function CaseQueue({ cases, activeCaseId, onSelectCase }: CaseQueueProps)
         ) : (
           cases.map((c) => {
             const isActive = c.thread_id === activeCaseId;
-            const isHighRisk = c.calibrated_confidence > 0.7;
+            const isHighRisk = (c.calibrated_confidence ?? 0) > 0.7;
 
             return (
               <button
@@ -68,7 +68,7 @@ export function CaseQueue({ cases, activeCaseId, onSelectCase }: CaseQueueProps)
                   </span>
                 </div>
                 <div className="flex justify-between items-center text-xs text-slate-400 font-mono mt-2">
-                  <span>Conf: {(c.calibrated_confidence * 100).toFixed(1)}%</span>
+                  <span>Heuristic {c.calibrated_confidence?.toFixed(2) ?? "unscored"}</span>
                   {c.escalated_at && (
                     <span className="bg-red-500/20 text-red-400 px-1.5 py-0.5 rounded text-[10px] font-bold animate-pulse">
                       ESCALATED

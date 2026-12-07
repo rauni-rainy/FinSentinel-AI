@@ -1,5 +1,7 @@
 "use client";
 
+import { apiBase } from "../api";
+
 import { useEffect, useState } from "react";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
 
@@ -16,7 +18,7 @@ export function TrustScorePanel() {
   useEffect(() => {
     // We would ideally fetch a timeseries array. The backend `/metrics/trust` currently returns only the latest.
     // For this milestone demo, let's fetch it, but we can also mock historical points to show the Recharts trend.
-    fetch("http://localhost:8000/metrics/trust")
+    fetch(`${apiBase}/metrics/trust`)
       .then((res) => res.json())
       .then((metrics) => {
         if (!Array.isArray(metrics) || metrics.length === 0) return;

@@ -41,10 +41,11 @@ def clean_transaction_data(df: pd.DataFrame, file_digest: str | None = None) -> 
     frame["id"] = [f"file-{batch}-{pos}" if pd.isna(value) or value == "" else value
                    for pos, value in enumerate(ids, start=1)]
     with duckdb.connect(":memory:") as connection:
+        connection.execute("SET TimeZone = 'UTC'")
         connection.register("raw_transactions", frame)
         rows = connection.execute("""
             SELECT id, COALESCE(NULLIF(TRIM(account_id::VARCHAR), ''), 'ACC_UNKNOWN') AS account_id,
-                   COALESCE(TRY_CAST(timestamp AS TIMESTAMP),
+                   COALESCE(TRY_CAST(timestamp AS TIMESTAMPTZ)::TIMESTAMP,
                             TRY_STRPTIME(timestamp::VARCHAR, ['%m/%d/%Y', '%Y.%m.%d'])) AS timestamp,
                    TRIM(amount::VARCHAR) AS amount,
                    COALESCE(NULLIF(TRIM(merchant_category::VARCHAR), ''), 'CATEGORY_UNKNOWN') AS merchant_category,

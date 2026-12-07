@@ -1,11 +1,8 @@
 """Set UPLOAD_TEST_DATABASE_URL to a disposable PostgreSQL database to run these tests."""
 import io
 import os
-import socket
-import subprocess
 import sys
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -148,29 +145,9 @@ def test_bad_batch_creates_no_payment_or_background_job(upload_app, body, status
 
 @pytest.mark.skipif(os.getenv("UPLOAD_BROWSER_TEST") != "1", reason="set UPLOAD_BROWSER_TEST=1 with a built frontend")
 def test_browser_receipt_against_database(upload_app):
-    import uvicorn
-
+    from browser_server import run_browser
     client, database, batches = upload_app
-    frontend = Path(__file__).resolve().parents[2] / "frontend"
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(client.app, lifespan="off", log_level="warning"))
-        worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        worker.start()
-        try:
-            deadline = time.monotonic() + 10
-            while not server.started:
-                assert worker.is_alive() and time.monotonic() < deadline, "upload API failed to start"
-                time.sleep(0.05)
-            subprocess.run(
-                ["node", "node_modules/@playwright/test/cli.js", "test", "--reporter=line"],
-                cwd=frontend, env={**os.environ, "UPLOAD_TEST_HTTP_URL": f"http://127.0.0.1:{port}"},
-                check=True, timeout=120,
-            )
-        finally:
-            server.should_exit = True
-            worker.join(timeout=10)
+    run_browser(client.app, "upload.spec.mjs")
     with database.connect() as connection:
         assert connection.execute(select(Transaction.id, Transaction.amount).order_by(Transaction.id)).all() == [
             ("001", Decimal("12.34")), ("002", Decimal("12.34")),

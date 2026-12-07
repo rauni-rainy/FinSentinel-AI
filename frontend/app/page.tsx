@@ -1,5 +1,7 @@
 "use client";
 
+import { apiBase } from "../api";
+
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { CaseQueue, PendingCase } from "../components/CaseQueue";
@@ -13,13 +15,11 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
 
   const fetchCases = () => {
-    fetch("http://localhost:8000/cases/pending")
+    fetch(`${apiBase}/cases/pending`)
       .then((res) => res.json())
       .then((data) => {
         setCases(data);
-        if (data.length > 0 && (!activeCaseId || !data.find((c: any) => c.thread_id === activeCaseId))) {
-          setActiveCaseId(data[0].thread_id);
-        }
+        setActiveCaseId(current => data.some((c: PendingCase) => c.thread_id === current) ? current : data[0]?.thread_id ?? null);
         setLoading(false);
       })
       .catch((err) => {
@@ -31,7 +31,7 @@ export default function Home() {
   useEffect(() => {
     fetchCases();
     
-    const ws = new WebSocket("ws://localhost:8000/ws/notifications");
+    const ws = new WebSocket(`${apiBase.replace(/^http/, "ws")}/ws/notifications`);
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
@@ -53,7 +53,7 @@ export default function Home() {
   };
 
   const downloadReport = () => {
-    window.location.href = "http://localhost:8000/reports/executive_summary?session_id=all";
+    window.location.href = `${apiBase}/reports/executive_summary?session_id=all`;
   };
 
   return (

@@ -30,24 +30,34 @@ The expected receipt is **3 rows received, 2 rows inserted**. A separate databas
 
 The receipt covers insertion. A successful nonempty batch schedules a background investigation. Its completion, case counts, model accuracy, and inference costs require their own measurements. Historical uploads created by older versions may have randomly assigned IDs and cannot reliably be matched to their original files.
 
+## Follow one payment into review
+
+Upload a ledger, open the triage queue at `/`, select a payment and expand its seven-day history. The cockpit shows the count and the contributing ledger IDs, timestamps and amounts. The interval starts exactly seven days before the payment and ends just before the payment timestamp. Rows with the same timestamp are excluded. The worker takes one database snapshot of this window at intake. Late imports can affect future investigations. Reopening or resuming the original case reads the saved snapshot. Missing account or time is displayed as unavailable. A measured count of zero means the window was searched and contained no prior rows.
+
+The classifier uses amount deviation, device and merchant history, and payment count. A familiar low-value payment can finish screening without a model call. A payment at or above the configured absolute amount threshold pauses even when the classifier returns `PASS`. Investigation closure requires a reviewer to resume the LangGraph interrupt. The existing amount-based score is a triage heuristic. It has no measured fraud probability attached to it.
+
+Ollama can supply a suggested typology. If the service is unavailable or returns invalid output, the cockpit labels the source as rule-based. Case retrieval uses measured cosine distances from stored `nomic-embed-text` vectors. Legacy vectors have unknown provenance and require re-embedding for this search. Apply the latest Alembic revision before running the worker. Configure `OLLAMA_BASE_URL` for the backend's network and `HIGH_RISK_AMOUNT_THRESHOLD` for the ledger currency (default 10000). A successful upload receipt confirms the ledger commit. The in-process background worker still needs a durable retry mechanism to recover automatically from a process crash.
+
 ## Reproduce the checks
 
 The [verification workflow](.github/workflows/upload-receipt.yml) provisions PostgreSQL, builds the frontend, runs the tests, and launches Chromium. For a local run, use Python 3.12, Node 22, and a disposable PostgreSQL database whose test user can create schemas. From the repo root with a Python virtual environment active:
 
 ```bash
-python -m pip install -r backend/tests/requirements-upload.txt
+python -m pip install -r backend/tests/requirements-investigation.txt
 npm ci --prefix frontend
 (cd frontend && npx playwright install chromium)
 npm --prefix frontend test
 npm --prefix frontend run build
 export UPLOAD_TEST_DATABASE_URL='postgresql+psycopg://test_user:test_password@127.0.0.1:5432/receipt_test'
 export UPLOAD_BROWSER_TEST=1
-python -m pytest -q -s backend/tests/test_ingestion.py backend/tests/test_upload_receipt.py
+python -m pytest -q -s backend/tests/test_ingestion.py backend/tests/test_upload_receipt.py backend/tests/test_history_evidence.py backend/tests/test_agent.py backend/tests/test_investigation_graph.py backend/tests/test_fork_time_travel.py backend/tests/test_fast_path.py
 ```
 
 In PowerShell, use `$env:UPLOAD_TEST_DATABASE_URL = '...'` and `$env:UPLOAD_BROWSER_TEST = '1'`. Run the Playwright install command from the frontend directory. An installed Edge browser can be selected with `$env:PW_CHANNEL = 'msedge'`.
 
 Each database test creates a uniquely named schema with the application's transaction table, queries it on a separate connection, and removes the schema afterward. The browser fixture starts the production frontend on port 3141 and the FastAPI app on an ephemeral loopback port. It forwards the browser's multipart upload to that isolated API. A test recorder receives the background sweep call. Two additional browser scenarios supply controlled API replies for error, retry, and zero-count checks. Running the suite without the database URL or browser flag reports the corresponding tests as skipped.
+
+The investigation browser test uploads two equal-amount targets against accounts with one and twelve qualifying prior payments. It compares the displayed IDs with a separate SQL query. These fixtures are synthetic. The investigation suite runs the real upload worker and uses PostgreSQL checkpoints. Set `PGVECTOR_TEST=1` with a pgvector-enabled disposable database to exercise the migrations and an independently calculable similarity result. Set `LIVE_OLLAMA_TEST=1` with the configured reasoning model running locally to exercise a live model response. CI exercises the offline path and database retrieval.
 
 ### What the checks exercise
 
@@ -69,7 +79,7 @@ On December 7, 2026, the local Windows run used Python 3.12, Node 22, PostgreSQL
 | Persistence and migrations | [Models](backend/models.py) and [Alembic revisions](backend/alembic/versions/) |
 | Architecture and review requirements | [Project constitution](AGENTS.md) |
 
-The [Compose configuration](docker-compose.yml) describes the frontend, backend, and pgvector-enabled PostgreSQL services. For the upload UI, `NEXT_PUBLIC_BACKEND_URL` is the API address reachable by the **browser** when the frontend is built. It defaults to `http://localhost:8000` for local development. The full investigation stack additionally needs database migrations, model services, and separate verification of checkpointing and human review.
+The [Compose configuration](docker-compose.yml) describes the frontend, backend, and pgvector-enabled PostgreSQL services. For the upload UI, `NEXT_PUBLIC_BACKEND_URL` is the API address reachable by the **browser** when the frontend is built. It defaults to `http://localhost:8000` for local development. The full investigation stack uses database migrations and a reachable Ollama service for model-generated suggestions.
 
 <details>
 <summary>Earlier prototype screenshots</summary>

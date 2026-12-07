@@ -35,7 +35,7 @@ def run():
     
     # Generate historical cases with nomic-embed-text via Ollama
     print("Generating pgvector embeddings for historical cases...")
-    embedder = OllamaEmbeddings(model="nomic-embed-text")
+    embedder = OllamaEmbeddings(model="nomic-embed-text", base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"))
     case_templates = [
         {"summary": "Account Takeover (ATO): high velocity transfers to external merchants following IP location change.", "is_fraud": True},
         {"summary": "Structuring: multiple rapid transactions just below reporting thresholds to retail categories.", "is_fraud": True},
@@ -44,31 +44,23 @@ def run():
         {"summary": "Normal variance: recurring vendor payment clearing at month end.", "is_fraud": False}
     ]
     
-    import urllib.request
-    try:
-        urllib.request.urlopen("http://localhost:11434/", timeout=1)
-        ollama_running = True
-    except Exception:
-        ollama_running = False
-        print("Warning: Ollama not running locally. Using fallback deterministic vectors.")
-    
     for idx, c in enumerate(case_templates):
-        if ollama_running:
-            try:
-                emb = embedder.embed_query(c["summary"])
-            except Exception:
-                emb = [0.0] * 768
-                emb[idx] = 1.0
+        case_id = str(uuid.uuid4())
+        log_audit(case_id, "seed_case", "embedding_request", {"model": "nomic-embed-text", "input": c["summary"]}, {})
+        try:
+            emb = embedder.embed_query(c["summary"])
+        except Exception as exc:
+            log_audit(case_id, "seed_case", "embedding_unavailable", {}, {"error": type(exc).__name__})
+            emb = None
         else:
-            emb = [0.0] * 768
-            emb[idx] = 1.0
-            
+            log_audit(case_id, "seed_case", "embedding_result", {}, {"dimensions": len(emb)})
+
         hc = HistoricalCase(
-            id=str(uuid.uuid4()),
+            id=case_id,
             transaction_id=f"hist_{idx}",
             summary=c["summary"],
             is_fraud=c["is_fraud"],
-            embedding=emb
+            nomic_embedding=emb
         )
         db.add(hc)
     db.commit()
@@ -102,6 +94,7 @@ def run():
                 "amount": float(t.amount),
                 "merchant_category": t.merchant_category,
                 "merchant_id": t.merchant_id,
+                "device_id": t.device_id,
                 "timestamp": t.timestamp.isoformat() if t.timestamp else None
             }
             

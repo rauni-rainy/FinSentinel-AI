@@ -4,8 +4,10 @@ import operator
 class InvestigationState(TypedDict):
     transaction: dict
     fast_screen_result: str
+    activity_evidence: dict
+    reasoning_source: str
     retrieved_similar_cases: list[dict]
-    investigation_notes: str
+    investigation_notes: dict | str
     risk_score: float
     calibrated_confidence: float
     recommended_action: str

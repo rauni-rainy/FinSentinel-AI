@@ -1,5 +1,7 @@
 "use client";
 
+import { apiBase } from "../api";
+
 import { useRef, useState } from "react";
 
 type UploadState =
@@ -30,8 +32,7 @@ export function DataDropzone({ onUploadSuccess }: { onUploadSuccess: (rows: numb
     try {
       const body = new FormData();
       body.append("file", file);
-      const base = (process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000").replace(/\/$/, "");
-      const response = await fetch(`${base}/upload-transactions`, { method: "POST", body });
+      const response = await fetch(`${apiBase}/upload-transactions`, { method: "POST", body });
       const receipt = await response.json().catch(() => null);
       if (!response.ok) {
         throw new Error(typeof receipt?.detail === "string" ? receipt.detail : `Upload failed (HTTP ${response.status}).`);

@@ -3,7 +3,7 @@ import datetime
 import os
 import json
 import hashlib
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -15,6 +15,9 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file_
 db_url = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/finsentinel")
 engine = create_engine(db_url)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+class AuditWriteError(RuntimeError):
+    """A required audit record could not be committed."""
 
 def compute_hash(execution_id, session_id, record_type, node_name, action_type, payload, result, latency_ms, cost, prompt, response, prev_hash):
     # Standardize JSON strings for reliable hashing
@@ -42,8 +45,8 @@ def log_audit(
 ):
     db = SessionLocal()
     try:
-        # Get the absolute latest row to lock in the chain
-        # Using with_for_update() would strictly prevent race conditions, but for this demo a simple order_by is sufficient.
+        # Serialize chain appends, including the first entry in an empty table.
+        db.execute(text("SELECT pg_advisory_xact_lock(707130721)"))
         last_log = db.query(AuditLog).order_by(AuditLog.seq_id.desc()).first()
         prev_hash = last_log.current_hash if last_log else "GENESIS"
         
@@ -73,7 +76,7 @@ def log_audit(
         db.commit()
     except Exception as e:
         db.rollback()
-        print(f"Failed to log audit: {e}")
+        raise AuditWriteError(f"Could not record {node_name}/{action_type}") from e
     finally:
         db.close()
 

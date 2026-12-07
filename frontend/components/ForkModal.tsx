@@ -1,5 +1,7 @@
 "use client";
 
+import { apiBase } from "../api";
+
 import { useState } from "react";
 
 
@@ -25,7 +27,7 @@ export function ForkModal({ isOpen, onClose, checkpointId, threadId, initialStat
       const parsedState = JSON.parse(jsonText);
       setLoading(true);
 
-      const res = await fetch(`http://localhost:8000/cases/${threadId}/fork`, {
+      const res = await fetch(`${apiBase}/cases/${threadId}/fork`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

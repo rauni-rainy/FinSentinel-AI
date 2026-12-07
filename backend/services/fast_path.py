@@ -9,6 +9,14 @@ class ScreenResult(Enum):
     AMBIGUOUS = "AMBIGUOUS"
     HIGH_CONFIDENCE_FLAG = "HIGH_CONFIDENCE_FLAG"
 
+
+def classify_signals(z_score: float, seen_device: bool, seen_merchant: bool, payments: int) -> ScreenResult:
+    if z_score > 4 or payments > 50:
+        return ScreenResult.HIGH_CONFIDENCE_FLAG
+    if z_score >= 2 or not seen_device or not seen_merchant or payments > 10:
+        return ScreenResult.AMBIGUOUS
+    return ScreenResult.PASS
+
 class RollingZScore:
     def __init__(self):
         # account_id -> {"count": int, "sum": float, "sum_sq": float}
@@ -114,13 +122,4 @@ class FastPathScreener:
         self.cms.add(velocity_key, 1)
         velocity = self.cms.estimate(velocity_key)
 
-        # Unified Decision Logic
-        if z > 4.0 or velocity > 50:
-            return ScreenResult.HIGH_CONFIDENCE_FLAG
-        
-        if (2.0 <= z <= 4.0) or not seen_device or not seen_merchant or velocity > 10:
-            # Note: For the very first transaction of an account, seen_device/seen_merchant will be False,
-            # triggering AMBIGUOUS. This is common in banking (new device login).
-            return ScreenResult.AMBIGUOUS
-
-        return ScreenResult.PASS
+        return classify_signals(z, seen_device, seen_merchant, velocity)

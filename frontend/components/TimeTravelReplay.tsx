@@ -1,5 +1,7 @@
 "use client";
 
+import { apiBase } from "../api";
+
 import { useEffect, useState } from "react";
 
 import { ForkModal } from "./ForkModal";
@@ -18,7 +20,7 @@ export function TimeTravelReplay({ caseId, onForked }: TimeTravelReplayProps) {
 
   useEffect(() => {
     setLoading(true);
-    fetch(`http://localhost:8000/cases/${caseId}/history`)
+    fetch(`${apiBase}/cases/${caseId}/history`)
       .then(res => res.json())
       .then(data => {
         // LangGraph history is usually returned in reverse chronological order, let's reverse it to chronological if so

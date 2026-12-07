@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Numeric, JSON, Boolean, Float, Integer, Identity
+from sqlalchemy import Column, String, DateTime, Numeric, JSON, Boolean, Float, Integer, Identity, Index
 from sqlalchemy.orm import declarative_base
 from pgvector.sqlalchemy import Vector
 
@@ -13,6 +13,7 @@ class Account(Base):
 
 class Transaction(Base):
     __tablename__ = 'transactions'
+    __table_args__ = (Index("ix_transactions_account_timestamp_id", "account_id", "timestamp", "id"),)
 
     id = Column(String, primary_key=True)
     account_id = Column(String, index=True)
@@ -51,7 +52,8 @@ class HistoricalCase(Base):
     transaction_id = Column(String, index=True)
     summary = Column(String)
     is_fraud = Column(Boolean)
-    embedding = Column(Vector(768))
+    embedding = Column(Vector())  # Legacy vectors can come from different encoders.
+    nomic_embedding = Column(Vector(768))
 
 class ModelTrustScore(Base):
     __tablename__ = 'model_trust_scores'

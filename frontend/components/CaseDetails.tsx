@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback } from "react";
 import { ReactFlow, Background, Controls, Node, Edge, MarkerType } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
+import { apiBase } from "../api";
 import { TimeTravelReplay } from "./TimeTravelReplay";
 
 interface CaseDetailsProps {
@@ -16,38 +17,48 @@ export function CaseDetails({ caseId, onProcessed }: CaseDetailsProps) {
   const [loading, setLoading] = useState(false);
   const [processing, setProcessing] = useState(false);
 
+  const [error, setError] = useState("");
   useEffect(() => {
+    const controller = new AbortController();
     setLoading(true);
-    fetch(`http://localhost:8000/cases/${caseId}`)
-      .then((res) => res.json())
+    setData(null);
+    setError("");
+    fetch(`${apiBase}/cases/${encodeURIComponent(caseId)}`, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error("Could not load this investigation.");
+        return res.json();
+      })
       .then((d) => {
         setData(d);
         setLoading(false);
       })
       .catch((err) => {
-        console.error(err);
+        if (controller.signal.aborted) return;
+        setError("Could not load this investigation.");
         setLoading(false);
       });
+    return () => controller.abort();
   }, [caseId]);
 
   const handleDecision = useCallback(
     async (decision: string) => {
-      if (processing) return;
+      if (processing || data?.thread_id !== caseId) return;
       setProcessing(true);
       try {
-        await fetch(`http://localhost:8000/cases/${caseId}/resume`, {
+        const result = await fetch(`${apiBase}/cases/${encodeURIComponent(caseId)}/resume`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ decision }),
         });
+        if (!result.ok) throw new Error("Review could not be saved.");
         onProcessed();
       } catch (err) {
-        console.error("Failed to resume thread:", err);
+        setError("Review could not be saved. Reload the case and try again.");
       } finally {
         setProcessing(false);
       }
     },
-    [caseId, processing, onProcessed]
+    [caseId, data, processing, onProcessed]
   );
 
   // Global Keyboard Listener
@@ -68,7 +79,8 @@ export function CaseDetails({ caseId, onProcessed }: CaseDetailsProps) {
 
   const [activeTab, setActiveTab] = useState<"trace" | "replay">("trace");
 
-  if (loading || !data) {
+  if (error) return <p role="alert" className="p-6 text-amber-300">{error}</p>;
+  if (loading || !data || data.thread_id !== caseId) {
     return (
       <div className="h-full w-full flex items-center justify-center text-slate-500 font-mono">
         <span className="animate-pulse mr-2">[~]</span> Loading case ledger...
@@ -109,20 +121,36 @@ export function CaseDetails({ caseId, onProcessed }: CaseDetailsProps) {
             <div className="w-8 h-8 rounded-full bg-slate-900 border-2 border-brand-blue flex items-center justify-center text-brand-blue z-10 shadow-[0_0_10px_rgba(30,136,229,0.5)] font-mono text-xs font-bold">&gt;</div>
             <div className="pt-1">
               <h4 className="font-mono text-sm text-slate-400">FAST SCREEN</h4>
-              <p className="text-slate-200 mt-1">Transaction isolated from ledger stream.</p>
+              <p className="text-slate-200 mt-1">{data.fast_screen_result || "Screen result unavailable"}</p>
+              {data.activity_evidence?.status === "measured" ? (
+                <details key={caseId} className="mt-2 text-sm text-slate-300">
+                  <summary className="cursor-pointer text-cyan-300">
+                    {data.activity_evidence.prior_count} prior {data.activity_evidence.prior_count === 1 ? "payment" : "payments"} in seven days
+                  </summary>
+                  <p className="my-2">From {data.activity_evidence.window_start} up to, excluding, {data.activity_evidence.window_end}.</p>
+                  <div className="max-h-64 overflow-auto">
+                    <table aria-label="Supporting payments" className="text-xs text-left">
+                      <thead><tr><th>Payment ID</th><th>Ledger time</th><th>Amount</th></tr></thead>
+                      <tbody>{data.activity_evidence.rows.map((row: {id: string; timestamp: string; amount: string | null}) => (
+                        <tr key={row.id}><td className="pr-2 break-all">{row.id}</td><td className="pr-2">{row.timestamp}</td><td>{row.amount ?? "Unknown"}</td></tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                </details>
+              ) : <p className="mt-2 text-sm text-slate-400">{data.activity_evidence?.reason || "This checkpoint has no recorded activity evidence."}</p>}
             </div>
           </div>
           <div className="flex gap-4">
             <div className="w-8 h-8 rounded-full bg-slate-900 border-2 border-brand-blue flex items-center justify-center text-brand-blue z-10 shadow-[0_0_10px_rgba(30,136,229,0.5)] font-mono text-xs font-bold">&gt;</div>
             <div className="pt-1">
               <h4 className="font-mono text-sm text-slate-400">SIMILAR CASES</h4>
-              <p className="text-slate-200 mt-1">Found {data.network?.nodes?.length - 3 || 0} historical links via pgvector.</p>
+              <p className="text-slate-200 mt-1">{data.similar_cases?.length ?? 0} historical cases returned.</p>
             </div>
           </div>
           <div className="flex gap-4">
             <div className="w-8 h-8 rounded-full bg-slate-900 border-2 border-brand-blue flex items-center justify-center text-brand-blue z-10 shadow-[0_0_10px_rgba(30,136,229,0.5)] font-mono text-xs font-bold">&gt;</div>
             <div className="pt-1 flex-1">
-              <h4 className="font-mono text-sm text-slate-400">LLM REASONING</h4>
+              <h4 className="font-mono text-sm text-slate-400">{data.reasoning_source === "ollama" ? "OLLAMA REASONING" : data.reasoning_source === "rules" ? "RULE-BASED FINDINGS" : "INVESTIGATION NOTES"}</h4>
               <div className="mt-2 bg-slate-950 border border-slate-800 p-4 rounded text-sm text-slate-300 font-mono leading-relaxed">
                 {typeof data.summary === 'object' && data.summary !== null ? (
                   <div className="flex flex-col gap-2">
@@ -157,10 +185,10 @@ export function CaseDetails({ caseId, onProcessed }: CaseDetailsProps) {
         <div>
           <div className="flex items-center gap-3 mb-2">
             <h2 className="text-2xl font-bold font-mono tracking-wider text-slate-100 flex items-center gap-2">
-              Txn: {data.transaction?.transaction_id?.substring(0, 8)}
+              Txn: {data.transaction?.transaction_id}
             </h2>
             <span className="px-2 py-0.5 text-xs font-mono border border-slate-600 rounded text-slate-400 uppercase">
-              {data.transaction?.transaction_type || 'TRANSFER'}
+              {data.transaction?.transaction_type || 'PAYMENT'}
             </span>
             <div className="flex bg-slate-800 rounded overflow-hidden ml-4">
               <button 
@@ -184,12 +212,12 @@ export function CaseDetails({ caseId, onProcessed }: CaseDetailsProps) {
             ${data.transaction?.amount?.toLocaleString(undefined, { minimumFractionDigits: 2 })}
           </div>
           <div className="flex items-center gap-4 text-sm font-mono">
-            <span className="text-slate-400">Risk: <span className={data.risk_score > 0.7 ? "text-red-400 font-bold" : "text-slate-200"}>{Math.round(data.risk_score * 100)}</span></span>
+            <span className="text-slate-400">Risk: <span className={data.risk_score > 0.7 ? "text-red-400 font-bold" : "text-slate-200"}>{data.risk_score == null ? "Unscored" : Math.round(data.risk_score * 100)}</span></span>
             <span className="text-slate-600">|</span>
-            <span className="text-slate-400">Conf: <span className="text-slate-200">{(data.calibrated_confidence * 100).toFixed(1)}%</span></span>
+            <span className="text-slate-400">Heuristic: <span className="text-slate-200">{data.calibrated_confidence == null ? "Unscored" : data.calibrated_confidence.toFixed(2)}</span></span>
             <span className="text-slate-600">|</span>
             <span className="text-slate-400 flex items-center gap-2">
-              AI suggests: 
+              Triage action
               <span className={`font-bold flex items-center gap-1 ${
                 data.recommended_action === 'DENY' ? 'text-red-500' : 
                 data.recommended_action === 'ESCALATE' ? 'text-amber-500' : 'text-emerald-500'

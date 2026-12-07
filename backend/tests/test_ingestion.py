@@ -37,3 +37,9 @@ def test_clean_transaction_data_dates():
     assert not pd.isna(cleaned.loc[cleaned['id'] == '1', 'timestamp'].iloc[0])
     # Invalid date should become NaT/Null
     assert pd.isna(cleaned.loc[cleaned['id'] == '2', 'timestamp'].iloc[0])
+
+
+def test_offset_timestamps_share_the_same_ledger_clock():
+    raw = pd.DataFrame({"id": ["utc", "offset"], "amount": [1, 1],
+                        "timestamp": ["2026-12-07T12:00:00Z", "2026-12-07T17:30:00+05:30"]})
+    assert clean_transaction_data(raw)["timestamp"].tolist() == [datetime.datetime(2026, 12, 7, 12)] * 2
